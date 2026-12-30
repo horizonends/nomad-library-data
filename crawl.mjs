@@ -386,6 +386,7 @@ async function crawlReader(id, st) {
           if (g.status !== "fulfilled") { log(`  ${id} ${t.key} page ${batch[k]}: ${g.reason?.message}`); return; }
           if (lib._ck) st.ck = lib._ck;
           for (const x of g.value) if (x?.id && x.title && !st.ids.has(String(x.id))) { st.ids.add(String(x.id)); st.rows.push(shapeReader({ ...x, f: x.f || t.f })); }
+          if (g.value.left) { st.left ||= {}; st.left[t.key] = (st.left[t.key] || 0) + g.value.left; }
           done.add(batch[k]); stats.pages++;
         });
         // Arena copies can span days. Use the site's existing [time, row count] batches for "as of".
@@ -605,7 +606,10 @@ function dropFalseGames(rows) {
 }
 function validate(rows, st, prev) {
   const problems = [];
-  const expected = Object.values(st.fmts).reduce((n, v) => n + v.count, 0);
+  // A list of every kind of video counts tapes and streaming titles too, which the reader leaves out: Richmond BC's 3,879 discs
+  // and games were read in full and thrown away 5 times "for a catalog of 13,794" (12.28.26). At most 85% can be left out that
+  // way: beyond that the reader probably no longer recognizes a disc.
+  const expected = Object.entries(st.fmts).reduce((n, [f, v]) => n + v.count - Math.min(st.left?.[f] || 0, Math.floor(v.count * 0.85)), 0);
   if (!rows.length) problems.push("no titles");
   const bad = rows.filter(r => !Array.isArray(r) || r.length !== 15 || !r[0] || !r[1]).length;
   if (bad > rows.length * 0.02) problems.push(`${bad} malformed rows`);
@@ -616,13 +620,19 @@ function validate(rows, st, prev) {
   // a copy made before its reader was fixed (retry.json) may have been too big: books copied as games, a whole consortium
   const fixedAt = Date.parse(RETRY[String(st.slug || "").split(".")[0]] || "") || 0;
   if (prev?.total && !(prev.finished < fixedAt) && rows.length < prev.total * 0.6) problems.push(`${rows.length} titles is far below the previous copy (${prev.total})`);
+  // The catalog still counts about what the published copy has, but a fifth or more of it didn't arrive: pages went missing on
+  // the way (Eastern Shore MD: 19,255 of 28,079, the copy before had 28,050; 12.28.26). Catalogs whose formats overlap never had 90%.
+  if (expected && prev?.total >= expected * 0.9 && rows.length < Math.min(expected, prev.total) * 0.8 && !GUARD_ACCEPT[st.slug]) problems.push(`${rows.length} titles arrived of ${expected}, the previous copy has ${prev.total}`);
   return problems;
 }
 
 // the name goes into the copy too, for visitors who open it from a shared link (an address is not a name)
 const MARKS = { acute: "\u0301", grave: "\u0300", uml: "\u0308", circ: "\u0302", tilde: "\u0303", cedil: "\u0327" };
 // page titles as names: "Calexico Libraries Online            / All Locations", "Alad&iacute;"
-const tidyName = n => String(n || "").replace(/&([a-z])(acute|grave|uml|circ|tilde|cedil);/gi, (_, l, m) => (l + MARKS[m]).normalize("NFC")).replace(/&amp;/g, "&").replace(/\s{3,}\/.*$/, "").replace(/\s+/g, " ").trim();
+// and the ones that name a page, not a library: 20 Enterprise catalogs were all called "Home Room" (12.21.26). No name is
+// better: the site then shows the catalog's address.
+const NO_NAME = /^(home ?(room|page)?|main( page)?|welcome|catalog(ue)?|library catalog(ue)?|search|bento|default|untitled|[a-z]+_(all)?)$/i;
+const tidyName = n => String(n || "").replace(/&([a-z])(acute|grave|uml|circ|tilde|cedil);/gi, (_, l, m) => (l + MARKS[m]).normalize("NFC")).replace(/&amp;/g, "&").replace(/\s{3,}\/.*$/, "").replace(/\s+/g, " ").trim().replace(NO_NAME, "");
 const nameField = n => n && !/^[a-z0-9.-]+\.[a-z]{2,}(_.*)?$/i.test(n) ? `,"name":${JSON.stringify(n)}` : "";
 // Too few films with an IMDb rating means the list is full of books or music. IMDb's titles here are English, so a German
 // or Spanish shelf matches fewer (published ones: 25 to 39%, books: 5 to 7%); Reutlingen's 18,525 titles were read and
@@ -657,6 +667,13 @@ async function finishLibrary(slug, st, name, index) {
     if (rated < films * ratedFloor(slug)) problems.push(`only ${rated} of ${films} films got a rating`);
   }
   if (degraded > rows.length * 0.02) problems.push(`ratings lookup failed for ${degraded} titles`);
+  // The exception in retry.json for a whole system ("polaris") was meant for books copied as games: it doesn't cover films.
+  // Edison (NJ) went from 48,046 titles to 9,820 through it, because its DVD filter came back empty once (12.22.26).
+  // A library named in retry.json isn't excused either (Cornwall ON lost 5,937 DVDs that way, 12.24.26): a drop on purpose goes in guard-accept.json.
+  {
+    const before = (publishedCopy(slug)?.rows || []).filter(r => r[3] !== "g").length;
+    if (before >= 500 && films < before * 0.6 && !GUARD_ACCEPT[slug]) problems.push(`${films} films is far below the previous copy (${before})`);
+  }
   if (problems.length) return { result: "failed", error: "validation: " + problems.join("; ") };
   // validate() already judged the title count (with the retry.json exception), so the guard only judges covers here
   const worse = DRY ? null : guardCopy(slug, rows, st.sc || "", { titles: false });
@@ -743,7 +760,8 @@ function seedTags(bc) {
 const mergeTags = (now, before) => before ? [...new Set([...(now || "").split(","), ...before.split(",")].filter(Boolean))].join(",") : now;
 // not one title on the shelf in a whole copy: the catalog's lists carry no shelf status, so the page must not say
 // "checked out" about every title (Allegheny, San Francisco, San Mateo, Toledo...: nomad-library #110)
-const noShelf = rows => rows.length > 50 && !rows.some(r => r[6]);
+// (a handful out of thousands is none: Eastern Shore MD 4 of 28,050, Fairfax VA 5 of 5,552, all the rest "checked out"; 12.28.26)
+const noShelf = rows => { let n = 0; for (const r of rows) if (r[6]) n++; return rows.length > 50 && n < Math.max(1, rows.length >= 1000 ? rows.length * 0.002 : 1); };
 // a published mirror copy whose titles lost their covers or genre tags gets them back from the seed now, not at its
 // next refresh (Chicago waited 17 days for its 1,079 foreign films), and says so when it has no shelf status
 function repairMirror(bc, G) {
@@ -790,7 +808,8 @@ const GUARD_COVER_DROP = +(process.env.GUARD_COVER_DROP || 0.05), GUARD_MIN_TITL
 const GUARD_ACCEPT = readJson(new URL("./guard-accept.json", import.meta.url), {});
 function publishedCopy(slug) { try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(OUT, "snap", slug + ".json.gz")))); } catch { return null; } }
 function coverShare(rows, sc) { if (!rows?.length) return 0; let n = 0; for (const r of rows) if (r[5] && mirrorCover(r[5], sc)) n++; return n / rows.length; }
-function guardCopy(slug, rows, sc, { old = publishedCopy(slug), titles = true } = {}) {
+const shelfShare = rows => rows.filter(r => r[6]).length / (rows.length || 1);
+function guardCopy(slug, rows, sc, { old = publishedCopy(slug), titles = true, shelf = true } = {}) {
   if (!old?.rows?.length || !rows.length) return null;
   const oldSc = old.sc || sc, before = new Map();
   for (const r of old.rows) { const c = r[5] && mirrorCover(r[5], oldSc); if (c && (String(r[5])[0] !== "~" || sc)) before.set(r[0], r[5]); }
@@ -799,6 +818,8 @@ function guardCopy(slug, rows, sc, { old = publishedCopy(slug), titles = true } 
   if (kept) log(`guard ${slug}: ${kept} titles kept the cover they had`);
   const was = coverShare(old.rows, oldSc), now = coverShare(rows, sc), why = [];
   if (titles && rows.length < old.rows.length * GUARD_MIN_TITLES) why.push(`${rows.length} titles, the published copy has ${old.rows.length}`);
+  // one failed shelf question used to be saved as "every disc is out" (Staffordshire, 12.22.26)
+  if (shelf && shelfShare(old.rows) >= 0.05 && shelfShare(rows) < 0.01) why.push(`no title is on the shelf, the published copy has ${(shelfShare(old.rows) * 100).toFixed(0)}%`);
   // a copy that grew a lot (12,054 -> 23,380 titles at a Cleveland-area library, 6,229 -> 7,113 at Poudre River) and has more covers in all is the better one
   const grew = rows.length >= old.rows.length * 1.1 && now >= 0.8 && now * rows.length >= was * old.rows.length;
   if (now < was - GUARD_COVER_DROP && !grew) why.push(`covers on ${(now * 100).toFixed(0)}% of titles, the published copy has ${(was * 100).toFixed(0)}%`);
@@ -810,6 +831,19 @@ function guardCopy(slug, rows, sc, { old = publishedCopy(slug), titles = true } 
 function publishMirror(bc, rows, when = Date.now()) {
   const m = MIRRORS[bc], file = path.join(OUT, "snap", bc + ".json.gz");
   let old = null; try { old = JSON.parse(zlib.gunzipSync(fs.readFileSync(file))); } catch {}
+  // moved: the library changed systems, so its record numbers changed too (Collegedale TN went from Polaris to Atriuum,
+  // 12.30.26). At the first switch the old rows get the new number of the same disc, by its barcode in the cover link or
+  // else by title and format. The proof, covers, tags and holds below then work as always; a title without a match counts as missing.
+  if (m.moved && old?.rows?.length && index[bc]?.src !== m.reader) {
+    const upc = r => (String(r[5] || "").match(/(?:[?&]upc=|^~[^~]*~)0*(\d{10,14})(?!\d)/) || [])[1];
+    const key = r => r[3] + "|" + `${r[1]}${r[2] || ""}`.toLowerCase().normalize("NFD").replace(/[^\p{L}\p{N}]/gu, "");
+    const byUpc = new Map(), byTitle = new Map(), used = new Set();
+    for (const r of rows) { const u = upc(r); if (u && !byUpc.has(u)) byUpc.set(u, r[0]); if (!byTitle.has(key(r))) byTitle.set(key(r), []); byTitle.get(key(r)).push(r[0]); }
+    const strip0 = m.strip ? new RegExp(m.strip) : null, idOf = id => m.prefix + (strip0 ? String(id).replace(strip0, "") : id), got = new Map();
+    for (const r of old.rows) { const id = byUpc.get(upc(r)); if (id !== undefined && !used.has(id)) { used.add(id); got.set(r, id); } }
+    for (const r of old.rows) if (!got.has(r)) { const id = (byTitle.get(key(r)) || []).find(x => !used.has(x)); if (id !== undefined) { used.add(id); got.set(r, id); } }
+    old = { ...old, rows: old.rows.map(r => [got.has(r) ? idOf(got.get(r)) : "gone:" + r[0], ...r.slice(1)]) };
+  }
   // holds: a catalog that shows none in its result list keeps the last count BiblioCommons gave us
   const oldHolds = new Map((old?.rows || []).map(r => [r[0], r[7]]));
   // genres: BiblioCommons tagged titles from their subjects (TV, documentary, foreign, family...); the catalog
@@ -843,9 +877,15 @@ function publishMirror(bc, rows, when = Date.now()) {
     (status.mirrors ||= {})[bc] = { state: "proven", reader: m.reader, kept: +kept.toFixed(3), size: +size.toFixed(2), at: new Date().toISOString() };
   }
   dropFalseDocs(out, imdbGenres);
-  if (!DRY && guardCopy(bc, out, sc, { old })) return false;
+  // "keep": "g" = a format our reader can't find in that catalog yet (Las Vegas hides its game type): the titles we had stay,
+  // at the end and with their own older date, so the page still says when their shelf status was read
+  let kept = [];
+  if (m.keep && old?.rows?.length) { const have = new Set(out.map(x => x[0])); kept = old.rows.filter(r => m.keep.includes(r[3]) && !have.has(r[0])); }
+  const fresh = out.length, keptAt = kept.length ? old.full || old.finished : 0;
+  out.push(...kept);
+  if (!DRY && guardCopy(bc, out, sc, { old, shelf: false })) return false;   // a library's own catalog may show no shelf status at all
   const now = when;
-  const raw = `{"ver":${now},"finished":${now},"full":${now},"total":${out.length},"sc":${JSON.stringify(sc)},"src":${JSON.stringify(m.reader.split(".")[0])}${noShelf(out) ? ',"na":1' : ""}${own ? `,"rec":${JSON.stringify(index[m.reader]?.rec || "")},"sys":${JSON.stringify(m.reader.split(".")[0])}` : ""},"rows":[${out.map(x => JSON.stringify(x)).join(",")}]}`;
+  const raw = `{"ver":${now},"finished":${now},"full":${keptAt || now}${keptAt ? `,"adds":[[${now},${fresh}]]` : ""},"total":${out.length},"sc":${JSON.stringify(sc)},"src":${JSON.stringify(m.reader.split(".")[0])}${noShelf(out) ? ',"na":1' : ""}${own ? `,"rec":${JSON.stringify(index[m.reader]?.rec || "")},"sys":${JSON.stringify(m.reader.split(".")[0])}` : ""},"rows":[${out.map(x => JSON.stringify(x)).join(",")}]}`;
   const gz = zlib.gzipSync(raw, { level: 9 });
   if (DRY) { writeAtomic(path.join(OUT, "dry", bc + ".json.gz"), gz); return; }
   writeAtomic(file, gz);
@@ -868,6 +908,8 @@ async function fillTwins(leadId, rows, when) {
     const file = path.join(OUT, "snap", id + ".json.gz"), old = publishedCopy(id);
     if (!old?.rows?.length || !old.rec) continue;
     const out = rows.map(r => [...r]);
+    // a neighbour's address may show no hold counts where this one does (Worthington, 12.22.26): they stay until its own next read
+    if (!out.some(r => r[7] > 0) && old.rows.some(r => r[7] > 0)) { const holds = new Map(old.rows.map(r => [r[0], r[7]])); for (const r of out) r[7] = holds.get(r[0]) || 0; }
     if (guardCopy(id, out, old.sc || "", { old })) { status.guard[id].of = when; continue; }   // not tried again with this same copy
     const raw = `{"ver":${when},"finished":${when},"total":${out.length},"sc":${JSON.stringify(old.sc || "")},"rec":${JSON.stringify(old.rec)},"sys":${JSON.stringify(old.sys || "")}${nameField(index[id].name)}${noShelf(out) ? ',"na":1' : ""},"rows":[${out.map(r => JSON.stringify(r)).join(",")}]}`;
     if (DRY) continue;
@@ -917,14 +959,47 @@ if (ROTATING) {
   if (G.rot?.day !== today) { if (G.rot) G.days = [G.rot, ...(G.days || [])].slice(0, 28); G.rot = { day: today, requests: 0, bursts: 0, refreshed: 0, blocks: 0 }; }
 }
 
+// ---- put a better copy back (restore.json: { "<slug>": { "bad": <"finished" of the worse copy>, "from": "<address of the good one>", "only": "holds" (optional:
+// keep the newer copy and only take the hold counts) } })
+// Every publish keeps its own address on Cloudflare (https://<deployment>.nomad-library-copies.pages.dev/snap/<slug>.json.gz), so a
+// copy that got worse is taken from the last good one. Only while the bad copy is the published one: a later read is never undone.
+const RESTORE = readJson(process.env.RESTORE_FILE || new URL("./restore.json", import.meta.url), {});
+let restored = 0;
+if (!ONLY && !DRY) for (const [slug, r] of Object.entries(RESTORE)) {
+  if (!index[slug] || index[slug].finished !== r.bad || index[slug].restored === r.bad) continue;
+  try {
+    const res = await fetch(r.from, { signal: AbortSignal.timeout(60e3) }); if (!res.ok) throw new Error("HTTP " + res.status);
+    let buf = Buffer.from(await res.arrayBuffer()); try { buf = zlib.gunzipSync(buf); } catch {}
+    let d = JSON.parse(buf.toString("utf8")); if (!d.rows?.length || !(d.finished < r.bad)) throw new Error("not an older copy");
+    if (r.only === "holds") {
+      const holds = new Map(d.rows.map(x => [x[0], x[7]])); d = publishedCopy(slug);
+      for (const x of d.rows) x[7] ||= holds.get(x[0]) || 0;
+    }
+    d.ver = Date.now();   // visitors who already have the worse one get this one; "finished" still says when the catalog was read
+    const raw = JSON.stringify(d), gz = zlib.gzipSync(raw, { level: 9 });
+    writeAtomic(path.join(OUT, "snap", slug + ".json.gz"), gz);
+    index[slug] = { ...index[slug], finished: d.finished, total: d.rows.length, bytes: gz.length, rawBytes: raw.length, restored: r.bad };
+    if (r.only !== "holds") {
+      delete index[slug].via; delete index[slug].own;
+      status.libraries[slug] = { state: "copied", finished: d.finished, total: d.rows.length, name: index[slug].name };
+      fs.rmSync(path.join(STATE, slug + ".json"), { force: true });
+    }
+    writeAtomic(idxPath, JSON.stringify(index)); restored++;
+    log(`restored ${slug}: ${d.rows.length} titles`);
+  } catch (e) { log(`::warning::restore ${slug}: ${cleanError(e.message)}`); }
+}
+
 const wanted = await wantedList();
 if (wanted === null && !ONLY) process.exit(4);
 const names = new Map(), asked = new Map(), urls = new Map();
-for (const [slug, name, at, url] of wanted || []) { names.set(slug, tidyName(name) || slug); asked.set(slug, at || 1); if (url) urls.set(slug, url); }
+// names.json: libraries whose catalog never says its name, looked up by hand
+const HAND_NAMES = readJson(new URL("./names.json", import.meta.url), {});
+for (const [slug, name, at, url] of wanted || []) { names.set(slug, HAND_NAMES[slug] || tidyName(name) || slug); asked.set(slug, at || 1); if (url) urls.set(slug, url); }
 // manual runs of reader libraries: ONLY_URLS="polaris.x.org_1-1033-0-0-1|https://x.org/polaris/?ctx=1.1033.0.0.1,..."
 for (const p of (process.env.ONLY_URLS || "").split(",").filter(Boolean)) { const i = p.indexOf("|"); if (i > 0) urls.set(p.slice(0, i), p.slice(i + 1)); }
 // libraries already copied stay fresh even if nobody has "requested" them lately (they were requested once)
-for (const [slug, e] of Object.entries(index)) if (!names.has(slug)) { if (e.name) e.name = tidyName(e.name); names.set(slug, e.name || slug); asked.set(slug, 0); }
+for (const [slug, e] of Object.entries(index)) { if (HAND_NAMES[slug]) e.name = HAND_NAMES[slug]; else if (e.name && !tidyName(e.name)) e.name = names.get(slug) || slug; }
+for (const [slug, e] of Object.entries(index)) if (!names.has(slug)) { if (e.name) e.name = tidyName(e.name) || slug; names.set(slug, e.name || slug); asked.set(slug, 0); }
 // a mirrored library is copied through its own catalog only while it is wanted or already copied
 for (const [bc, m] of Object.entries(MIRRORS)) if (index[bc] || names.has(bc)) { urls.set(m.reader, m.url); if (!names.has(m.reader)) { names.set(m.reader, index[bc]?.name || names.get(bc) || bc); asked.set(m.reader, asked.get(bc) || 1); } }
 let candidates = (ONLY ? ONLY.split(",") : [...names.keys()]).map(s => MIRRORS[s]?.reader || s).filter((s, i, a) => !MIRRORS[s] && a.indexOf(s) === i);
@@ -968,13 +1043,15 @@ for (const slug of candidates) {
   const stuckRetry = meta.attempts >= MAX_ATTEMPTS && meta.lastFailAt && now > meta.lastFailAt + stuckWait(meta.error);
   if (meta.attempts >= MAX_ATTEMPTS && !stuckRetry && !ONLY) { status.libraries[slug] = { ...meta, state: "stuck" }; continue; }
   if (meta.lastFailAt && !stuckRetry && now < meta.lastFailAt + backoffMs(meta.attempts || 1) && !ONLY) { waiting.push(slug); continue; }
-  queue.push({ slug, need, askedAt: asked.get(slug) ?? 0, finished: need === "topup" ? (idx.topped || idx.finished) : full, resume: !!st0 });
+  queue.push({ slug, need, askedAt: asked.get(slug) ?? 0, finished: need === "topup" ? (idx.topped || idx.finished) : full, resume: !!st0, last: need === "refresh" && isReader(slug) && polite.refusedLately(hostOf(slug)) });
 }
 // new requests first (oldest request first, so nobody starves), then refreshes oldest copy first
 // readers first: their copies take a minute or two and use the library's own catalog, not the BiblioCommons gateway
 // on the gateway line: top-ups first (a few requests each), then new libraries, then full refreshes
 const RANK = { topup: 0, new: 1, refresh: 2 };
-queue.sort((a, b) => (isReader(b.slug) - isReader(a.slug)) || (a.need === b.need ? (a.need === "new" ? a.askedAt - b.askedAt : a.finished - b.finished) : RANK[a.need] - RANK[b.need]));
+// a catalog that refused us lately goes after its neighbours: one refusal rests the whole shared server for 6 hours, and the same
+// library asked first at midnight cost about 250 SirsiDynix libraries their night again and again (hcpl2, 12.24 and 12.26.26)
+queue.sort((a, b) => (isReader(b.slug) - isReader(a.slug)) || (!!a.last - !!b.last) || (a.need === b.need ? (a.need === "new" ? a.askedAt - b.askedAt : a.finished - b.finished) : RANK[a.need] - RANK[b.need]));
 // right after a block, leave the gateway alone for a while; the reader libraries still get copied this slice
 const gatewayPaused = !ONLY && (status.gateway.pauseUntil || 0) > now;
 const dropGateway = () => { for (let i = queue.length - 1; i >= 0; i--) if (!isReader(queue[i].slug)) queue.splice(i, 1); };
@@ -998,7 +1075,7 @@ log(`${candidates.length} candidate libraries, ${queue.length} to work on (${que
 if (viaTwin) log(`${viaTwin} libraries are filled by a neighbour's copy of the same shared catalog`);
 if (asleep || restingLibs) log(`${asleep} refreshes wait for their catalog's night, ${restingLibs} libraries are on a resting server`);
 // a library newly added to mirrors.json is filled at once from the reader copy that already exists (dated as that copy)
-let mirroredNow = 0;
+let mirroredNow = restored;
 if (!ONLY) for (const [bc, m] of Object.entries(MIRRORS)) {
   const src = index[m.reader];
   // ten libraries that switched before status.json said so ("via") looked as if they were still frozen (12.19.26)
@@ -1072,7 +1149,7 @@ async function workOn(q) {
     if (r.result === "done") r = await finishLibrary(slug, st, name, index);
     if (r.result === "done") for (const bc of mirrorOf.get(slug) || []) if (index[bc] || names.has(bc)) publishMirror(bc, st.rows);
     if (r.result === "done" && !DRY) { checkTwin(slug, st.rows); await fillTwins(slug, st.rows, index[slug].finished); }
-  } catch (e) { saveState(st); r = e.blocked ? { result: "blocked", error: `the library gateway answered 403 (blocked) after ${stats.requests} requests this run` } : e.budget ? { result: "paused" } : e.resting ? { result: "resting" } : e.declined ? { result: "declined" } : { result: "failed", error: e.message }; }
+  } catch (e) { saveState(st); r = e.blocked ? { result: "blocked", error: `the library gateway answered 403 (blocked) after ${stats.requests} requests this run` } : e.budget ? { result: "paused" } : e.resting ? { result: "resting" } : e.declined ? { result: "declined" } : { result: "failed", error: e.message === "fetch failed" && e.cause ? `fetch failed (${e.cause.code || e.cause.message})` : e.message }; }
   const secs = ((Date.now() - t) / 1e3).toFixed(0);
   if (r.result === "done") {
     if (isReader(slug)) polite.finished(hostOf(slug));

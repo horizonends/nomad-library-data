@@ -40,6 +40,8 @@ a catalog whose result list shows none keeps the last count BiblioCommons gave. 
   found 57 more catalogs), and matching record numbers against the reader copies we already held.
 - One catalog can fill several BiblioCommons libraries (a consortium). `strip` (Sierra: `"^b"`) removes what the catalog
   puts in front of its record number.
+- `"moved": true` = the library changed systems, so its record numbers are new (Collegedale TN, Polaris to Atriuum, 12.30.26). The old id
+  stays and is filled from the new catalog; at the first switch discs are matched by barcode, then title and format, for the same 80% proof.
 - **A mirror must prove itself the first time** (`publishMirror`): the catalog has to hold at least 80% of the titles
   BiblioCommons listed, under the same record numbers, and be at most 1.6x the size. If not, the old copy stays and
   `status.json` `mirrors.<slug>` says `refused` with the numbers. A new mirror is filled at once from a reader copy that
@@ -72,10 +74,15 @@ Libraries of a consortium open the same catalog through their own address: Ohio'
 with the same shelf status, and each was read on its own. That was 61% of every Enterprise page and 35% of every Polaris
 page. `twins.json` lists such groups; one member is read and its copy fills the others (their own names, record links and
 covers stay). Rules, in `twins.mjs`:
+- `twins-hand.json`: the same library or catalog under two unrelated addresses (West Palm Beach's Encore and its classic catalog, Hawaii
+  old and new). `twins.mjs` looks inside one address only and adds these groups when it writes `twins.json`.
+- `names.json`: names looked up by hand for libraries whose catalog only says "Home Room" or "Home Page".
 - Twins must list the same titles **and** agree about the shelf beyond chance. Many catalogs show every library the same
   titles but its own branch's shelf status; those are always read on their own.
 - Every member is still read through its own address once every 30 days. If it no longer matches, it leaves the group
   (`solo` in index.json) and is read on its own again.
+- Vega gives every member its own address, so its libraries are compared per consortium (`x-nls.na.iiivega.com`, `y-nls.na.iiivega.com`;
+  12.21.26: 225 of 455 Vega copies are filled by a neighbour). Same proof: titles and shelf.
 - If the member that is read starts failing, the next one takes over. Filled copies say `via` in index.json.
 - Find the groups again after new libraries arrive: `node twins.mjs <folder of published copies>`. Test: `test/twins.mjs`.
 

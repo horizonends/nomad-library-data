@@ -71,6 +71,17 @@ test("Salt Lake County: no Blu-ray filter is honoured, so Blu-rays come from a k
   assert.deepEqual(d.map((r) => [r.id, r.f, r.title]), [["10", "d", "Alien"]]);
 });
 
+test("Seattle: most discs don't say 'dvd', so the words of the description are searched too, for that library only", async () => {
+  const answers = (limit, term) => limit === "TOM=*" && term === "dvd" ? list(200, [block(30, "Twin Peaks", "d", 2010), block(31, "Fargo", "d", 2009)])
+    : limit === "TOM=*" && term === "videodisc" ? list(300, [block(30, "Twin Peaks", "d", 2010), block(40, "Tampopo", "d", 2006), block(41, "Ran", "b", 2011), block(42, "A book about videodiscs", "k")])
+    : limit === "TOM=*" && term === "videodiscs" ? list(0, []) : EVERYTHING;
+  const go = async (url) => { const R = await load(), lib = R.libFromUrl(url), ctx = pac(menu([["TOM=bks", "Book"]]), answers); return { R, lib, ctx, d: (await R.plan(lib, ctx)).find((t) => t.f === "d") }; };
+  const { R, lib, ctx, d } = await go("https://spl.polarislibrary.com/polaris/");
+  assert.deepEqual(d.parts.map((p) => [p.term, p.pages, p.count > 0]), [["dvd", 2, true], ["videodisc", 3, false]], "the extra list doesn't raise the number of titles expected");
+  assert.deepEqual((await R.page(lib, d, 3, ctx)).map((r) => [r.id, r.f]), [["30", "d"], ["40", "d"], ["41", "b"]], "the format icon says what it is, a book is left out");
+  assert.deepEqual((await go("https://pac.example.org/polaris/")).d.parts.map((p) => p.term), ["dvd"], "no other catalog is asked more");
+});
+
 test("Onondaga: a DVD option labelled 'DVD - All Libraries' is read as DVD", async () => {
   const R = await load();
   const lib = R.libFromUrl("https://catalog.onlib.org/polaris/");
@@ -175,4 +186,80 @@ test("Baltimore County's own page theme is read, with '(DVD)' taken off the titl
   const lib = R.libFromUrl("https://catalog.bcpl.lib.md.us/polaris/"), plan = await R.plan(lib, ctx);
   const rows = await R.page(lib, plan.find((t) => t.f === "d"), 1, ctx);
   assert.deepEqual(rows.map((r) => [r.id, r.title, r.disc, r.avail]), [["31", "HEAT", 2026, 1], ["32", "Us (2019)", 2026, 1]]);
+});
+
+test("a filter from the catalog's own menu that finds nothing is asked again before it's believed (Edison NJ)", async () => {
+  const R = await load(); let n = 0;
+  const lib = R.libFromUrl("https://slow.example.org/polaris/");
+  const ctx = pac(menu([["TOM=dvd", "DVD"], ["TOM=vgm", "Video Game"]]), (limit, term) => {
+    if (limit === "TOM=dvd") return n++ ? list(43991, [block(1, "Heat", "d")]) : "";
+    if (limit === "TOM=vgm") return list(5, [block(9, "Halo", "g")]);
+    if (term === "dvd") return list(7800, [block(1, "Heat", "d")]);
+    return EVERYTHING;
+  });
+  const d = (await R.plan(lib, ctx)).find((t) => t.f === "d");
+  assert.deepEqual([d.count, d.parts.map((p) => p.lim).join()], [43991, "TOM=dvd"]);
+});
+
+// Cornwall ON, Rivershare and lpl, 12.23.26: ajaxresults sends you back to the search page until the results page was opened in the session
+test("a catalog that answers its list only after the results page was opened is read; others don't pay the extra request", async () => {
+  for (const picky of [true, false]) {
+    const R = await load();
+    const lib = R.libFromUrl("https://picky.example.org/polaris/");
+    const ctx = pac(menu([["TOM=dvd", "DVD"]]), () => list(1, [block(10, "Alien", "d", 1979)]));
+    const real = ctx.fetch.bind(ctx); let opened = 0;
+    ctx.fetch = async (url, init = {}) => {
+      const u = new URL(url);
+      if (/searchresults\.aspx$/i.test(u.pathname) && !u.searchParams.get("limit")) { opened++; ctx.calls.push(url); return { status: 200, ok: true, headers: { get: () => null, getSetCookie: () => ["seen=1; path=/"] }, async text() { return "<html>results page</html>"; } }; }
+      if (picky && /ajaxresults\.aspx$/i.test(u.pathname) && !/seen=1/.test(init.headers?.cookie || "")) { ctx.calls.push(url); return { status: 200, ok: true, headers: { get: () => null, getSetCookie: () => [] }, async text() { return "<html>" + "search page ".repeat(3000) + "</html>"; } }; }
+      return real(url, init);
+    };
+    const task = { f: "d", parts: [{ lim: "TOM=dvd", sort: "PD", pages: 1, count: 1 }] };
+    const rows = await R.page(lib, task, 1, ctx);
+    assert.deepEqual(rows.map((r) => r.title), ["Alien"]);
+    assert.equal(opened, picky ? 1 : 0);
+  }
+});
+
+// Cornwall ON, 12.24.26: "all formats" stops at 10,000, and 9,623 DVDs looked like the whole catalog
+test("a working filter with nearly as many hits as a capped 'all formats' is kept; an ignored one is still skipped", async () => {
+  for (const works of [true, false]) {
+    const R = await load();
+    const lib = R.libFromUrl("https://capped.example.org/polaris/");
+    const ctx = pac(menu([["TOM=dvd", "DVD"]]), (limit, term) => {
+      if (term !== "*") return list(3, [block(5, "A book", "k")]);
+      if (limit === "TOM=*") return list(10000, [block(1, "Some book", "k"), block(2, "Another book", "k")]);
+      if (limit === "TOM=dvd") return list(9623, works ? [block(10, "Alien", "d", 1979), block(11, "Heat", "d", 1995)] : [block(3, "Third book", "k"), block(4, "Fourth book", "k")]);
+      return "";
+    });
+    const d = (await R.plan(lib, ctx)).find((t) => t.f === "d");
+    assert.equal(d?.count ?? 0, works ? 9623 : 0);
+  }
+});
+
+// Cobleskill NY, 12.27.26: its menu lists no disc formats, and dvd, brd and vgm all answered the same 42,898 books and e-books
+test("a code the menu doesn't list that answers other things is skipped, and the word search finds the discs", async () => {
+  const R = await load();
+  const lib = R.libFromUrl("https://unlisted.example.org/polaris/");
+  const books = Array.from({ length: 30 }, (_, i) => block(100 + i, "Book " + i, "k"));
+  const ctx = pac(menu([["TOM=pgr", "Video - All Libraries"]]), (limit, term) => {
+    if (limit === "TOM=*" && term === "dvd") return list(2, [block(10, "Alien", "d", 1979), block(11, "Heat", "d", 1995)]);
+    if (limit === "TOM=*" && term === "*") return list(500000, [block(1, "Some book", "k")]);
+    if (/^TOM=(dvd|brd|vgm)$/.test(limit)) return list(42898, books);
+    return "";
+  });
+  const plan = await R.plan(lib, ctx);
+  assert.equal(plan.some((t) => t.count > 1000), false);
+  assert.equal(plan.find((t) => t.f === "d")?.parts[0].term, "dvd");
+});
+
+test("a page that comes back without titles in the middle of a list is a failed page, not a read one (Eastern Shore MD)", async () => {
+  const R = await load();
+  const lib = R.libFromUrl("https://pac.example.org/polaris/");
+  const ctx = pac(menu([["TOM=dvd", "DVD"]]), (l, t, p) => p === 2 || p === 4 ? "<div></div>" : list(400, [block(p, "Film " + p, "d")]));
+  const task = { f: "d", parts: [{ lim: "TOM=dvd", sort: "PD", pages: 4, count: 400 }] };
+  assert.equal((await R.page(lib, task, 1, ctx)).length, 1);
+  await assert.rejects(R.page(lib, task, 2, ctx), /page 2 of 4 came back without titles/);
+  assert.equal((await R.page(lib, task, 3, ctx)).length, 1);
+  assert.deepEqual(await R.page(lib, task, 4, ctx), [], "the last page may be empty: the list got shorter meanwhile");
 });

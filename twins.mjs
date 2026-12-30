@@ -36,25 +36,42 @@ export function leaders(groups, { index, broken = () => false }) {
   }
   return out;
 }
+// which copies are worth comparing: profiles at one address, or Vega libraries of one consortium. Vega gives every member its
+// own address (ell-nls.na.iiivega.com, itl-nls.na.iiivega.com), so until 12.21.26 none of its 455 copies was ever compared.
+export const familyOf = id => id.split("_")[0].replace(/^vega\.[^.]+-([^.-]+\.[a-z0-9]+\.iiivega\.com)$/, "vega.$1");
 export function findTwins(ids, read) {
   const hosts = new Map();
-  for (const id of ids) if (id.includes(".")) { const h = id.split("_")[0]; hosts.set(h, [...(hosts.get(h) || []), id]); }
+  for (const id of ids) if (id.includes(".")) { const h = familyOf(id); hosts.set(h, [...(hosts.get(h) || []), id]); }
   const groups = [];
   for (const list of hosts.values()) {
     if (list.length < 2) continue;
     let left = list.map(id => ({ id, rows: read(id) })).filter(x => x.rows?.length >= 300).sort((a, b) => b.rows.length - a.rows.length);
     while (left.length > 1) {
       const lead = left.shift(), same = left.filter(x => isTwin(compare(lead.rows, x.rows)));
-      if (same.length) { groups.push([lead.id, ...same.map(x => x.id)]); left = left.filter(x => !same.includes(x)); }
+      // the one that's read should be one that shows hold counts, if any does (Worthington, 12.22.26)
+      const holds = x => x.rows.some(r => r[7] > 0), all = [lead, ...same], first = all.find(holds) || lead;
+      if (same.length) { groups.push([first.id, ...all.filter(x => x !== first).map(x => x.id)]); left = left.filter(x => !same.includes(x)); }
     }
   }
   return groups.sort((a, b) => b.length - a.length || (a[0] < b[0] ? -1 : 1));
+}
+// the same library or catalog under two unrelated addresses (an old one, an Encore next to its classic catalog): findTwins
+// compares inside one address only, so these are kept by hand in twins-hand.json and join the groups found
+export function withHand(groups, hand) {
+  const out = groups.map(g => [...g]);
+  for (const h of hand) {
+    const hit = out.filter(g => g.some(id => h.includes(id))), all = [...new Set([...hit.flat(), ...h])];
+    for (const g of hit) out.splice(out.indexOf(g), 1);
+    out.push(all);
+  }
+  return out;
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const dir = process.argv[2], to = process.argv[3] || "twins.json";
   const ext = fs.readdirSync(dir).some(f => f.endsWith(".json.gz")) ? ".json.gz" : ".gz";
   const ids = fs.readdirSync(dir).filter(f => f.endsWith(ext)).map(f => f.slice(0, -ext.length));
-  const groups = findTwins(ids, id => { try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(dir, id + ext)))).rows; } catch { return null; } });
+  const found = findTwins(ids, id => { try { return JSON.parse(zlib.gunzipSync(fs.readFileSync(path.join(dir, id + ext)))).rows; } catch { return null; } });
+  const groups = withHand(found, JSON.parse(fs.readFileSync(new URL("./twins-hand.json", import.meta.url), "utf8")));
   fs.writeFileSync(to, "[\n" + groups.map(g => " " + JSON.stringify(g)).join(",\n") + "\n]\n");
   console.log(`${groups.length} groups, ${groups.reduce((n, g) => n + g.length - 1, 0)} libraries filled by a neighbour's copy`);
 }
